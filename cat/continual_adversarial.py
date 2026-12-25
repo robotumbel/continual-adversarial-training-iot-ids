@@ -119,6 +119,10 @@ class ContinualAdversarialTrainer:
         robust_replay: bool = True,   # replay samples pass the PGD inner loop
         robust_fisher: bool = True,   # EWC Fisher estimated on adversarial x
         replay_ratio:  float = 0.5,   # replay batch size = ratio * current batch
+        # R3 external comparators: None | 'derpp' | 'erace'
+        rehearsal:   str   = None,
+        der_alpha:   float = 0.5,     # DER++ logit-matching weight
+        der_beta:    float = 0.5,     # DER++ replay cross-entropy weight
     ):
         self.epsilon     = epsilon
         self.alpha       = alpha
@@ -132,6 +136,11 @@ class ContinualAdversarialTrainer:
         self.robust_replay = robust_replay
         self.robust_fisher = robust_fisher
         self.replay_ratio  = replay_ratio
+        if rehearsal not in (None, "derpp", "erace"):
+            raise ValueError(f"unknown rehearsal method {rehearsal!r}")
+        self.rehearsal = rehearsal
+        self.der_alpha, self.der_beta = der_alpha, der_beta
+        self._der_logits = {}         # id(exemplar) -> (exemplar, logits)
         self._seed_rng     = np.random.default_rng(random_seed)
         # Class-balanced focal loss; rebuilt per task via set_class_loss().
         # Until set, falls back to plain cross-entropy.
@@ -146,7 +155,21 @@ class ContinualAdversarialTrainer:
         )
 
     # ──────────────────────────────────────────────────────────────────
-    def set_class_loss(self, y_train, n_classes: int, device) -> None:
+    def set_class_loss(self, y_train, n_classes: int, device,
+                       mode: str = "cb_batch") -> None:
+        """mode: 'cb_batch' (R3 fix, weights over classes present in each
+        batch), 'cb_task' (legacy, withdrawn results) or 'ce' (plain
+        cross-entropy, fixed unit weights, no focal term)."""
+        if mode == "ce":
+            self.cls_loss_fn = None
+            return
+        if mode not in ("cb_batch", "cb_task"):
+            raise ValueError(f"unknown class-weight mode {mode!r}")
+        self._set_cb_loss(y_train, n_classes, device,
+                          per_batch=(mode == "cb_batch"))
+
+    def _set_cb_loss(self, y_train, n_classes: int, device,
+                     per_batch: bool) -> None:
         """Build a class-balanced focal loss for the current task's label
         distribution. Applied to EVERY backbone so the architecture
         comparison is not confounded by imbalance handling. Counts are
@@ -157,7 +180,7 @@ class ContinualAdversarialTrainer:
         counts = np.maximum(counts, 1.0)
         self.cls_loss_fn = ClassBalancedFocalLoss(
             samples_per_class=counts, beta=self.focal_beta,
-            gamma=self.focal_gamma).to(device)
+            gamma=self.focal_gamma, per_batch=per_batch).to(device)
 
     def _ce(self, logits, targets):
         """Class-balanced focal loss if configured, else plain CE."""
@@ -167,7 +190,7 @@ class ContinualAdversarialTrainer:
 
     def compute_total_loss(
         self, model: nn.Module, x: torch.Tensor, y: torch.Tensor,
-        n_current: Optional[int] = None,
+        n_current: Optional[int] = None, mask_absent: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """L_clean + beta*KL(clean||adv) + anomaly + KD + EWC.
 
@@ -185,8 +208,12 @@ class ContinualAdversarialTrainer:
             x_adv_src = x[:n_current]
 
         # ── adversarial example via TRADES KL-maximising PGD ──────────────
-        x_adv = _trades_adv(model, x_adv_src, self.epsilon, self.alpha,
-                            self.pgd_steps)
+        # beta_trades == 0 removes the robustness term; skipping the inner
+        # loop then gives identical parameter gradients at ~1/8 the cost
+        # (Seq-FT control and the beta=0 ablation, R3).
+        no_adv = self.beta_trades == 0.0
+        x_adv = None if no_adv else _trades_adv(
+            model, x_adv_src, self.epsilon, self.alpha, self.pgd_steps)
 
         out_clean = model(x)
         logits    = out_clean["logits"]
@@ -197,14 +224,25 @@ class ContinualAdversarialTrainer:
         n_cls = logits.size(1)
         valid = y < n_cls
         if valid.any():
-            ce = self._ce(logits[valid], y[valid])
+            ce_logits = logits[valid]
+            if mask_absent:
+                # ER-ACE: incoming rows compete only among the classes of
+                # the incoming batch, so old classes are not pushed down.
+                present = torch.zeros(n_cls, dtype=torch.bool,
+                                      device=logits.device)
+                present[y[valid].unique()] = True
+                ce_logits = ce_logits.masked_fill(~present, -1e9)
+            ce = self._ce(ce_logits, y[valid])
         else:
             ce = (logits * 0.0).sum()
 
         # TRADES robustness term (over the adversarially-treated rows only)
-        p_clean  = F.softmax(logits[:x_adv_src.size(0)], dim=-1).detach()
-        logp_adv = F.log_softmax(model(x_adv)["logits"], dim=-1)
-        kl       = F.kl_div(logp_adv, p_clean, reduction="batchmean")
+        if no_adv:
+            kl = (logits * 0.0).sum()
+        else:
+            p_clean  = F.softmax(logits[:x_adv_src.size(0)], dim=-1).detach()
+            logp_adv = F.log_softmax(model(x_adv)["logits"], dim=-1)
+            kl       = F.kl_div(logp_adv, p_clean, reduction="batchmean")
 
         # auxiliary anomaly head (binary benign-vs-attack on all samples)
         anm = F.binary_cross_entropy(anomaly.squeeze(-1), (y > 0).float())
@@ -259,6 +297,64 @@ class ContinualAdversarialTrainer:
         y = torch.as_tensor(yb, dtype=torch.long, device=device)
         return x, y
 
+    def _rehearsal_loss(self, model, n, device) -> torch.Tensor:
+        """Replay terms of the external comparators. Both add their terms to
+        the same adversarial objective on the incoming batch and read the
+        same exemplar memory as CAT; the auxiliary anomaly loss is kept on
+        rehearsed rows, as in every other replay variant."""
+        mem = self.cl.memory.per_class
+
+        def draw():
+            # class-balanced, exactly as ClassBalancedReservoir.sample()
+            per = max(1, n // len(mem))
+            rows, labels = [], []
+            for c, buf in mem.items():
+                for i in self._seed_rng.choice(len(buf), replace=False,
+                                               size=min(per, len(buf))):
+                    rows.append(buf[int(i)]); labels.append(c)
+            xb = torch.as_tensor(np.stack(rows), dtype=torch.float32,
+                                 device=device)
+            return rows, xb, torch.as_tensor(labels, device=device)
+
+        def supervised(xb, yb):
+            out = model(xb)
+            anm = F.binary_cross_entropy(out["anomaly_score"].squeeze(-1),
+                                         (yb > 0).float())
+            return self._ce(out["logits"], yb) + self.anomaly_w * anm
+
+        if self.rehearsal == "erace":          # Caccia et al., ICLR 2022
+            _, xb, yb = draw()
+            return supervised(xb, yb)
+        # DER++ (Buzzega et al., NeurIPS 2020): two independent draws
+        rows, xb, _ = draw()
+        z = torch.stack([self._der_logits[id(r)][1] for r in rows]).to(device)
+        loss = self.der_alpha * F.mse_loss(model(xb)["logits"], z)
+        _, xb, yb = draw()
+        return loss + self.der_beta * supervised(xb, yb)
+
+    @torch.no_grad()
+    def _store_der_logits(self, model, device) -> None:
+        """Record the logits of exemplars that entered memory at this task
+        boundary. Retained exemplars keep the logits stored on entry. The
+        reservoir replaces slots, so logits follow the exemplar, not the
+        slot; holding the array keeps its id() unique."""
+        kept, fresh = {}, []
+        for buf in self.cl.memory.per_class.values():
+            for r in buf:
+                if id(r) in self._der_logits:
+                    kept[id(r)] = self._der_logits[id(r)]
+                else:
+                    fresh.append(r)
+        was = model.training
+        model.eval()
+        for a in range(0, len(fresh), 512):
+            part = fresh[a:a + 512]
+            z = model(torch.as_tensor(np.stack(part), dtype=torch.float32,
+                                      device=device))["logits"].cpu()
+            kept.update({id(r): (r, z[k]) for k, r in enumerate(part)})
+        model.train(was)
+        self._der_logits = kept
+
     def train_task(
         self, model: nn.Module, loader, optimizer, device,
         epochs: int = 25, log_every: int = 5,
@@ -282,14 +378,19 @@ class ContinualAdversarialTrainer:
 
                 # ── mix replay samples (Paper-3: robust replay) ───────────
                 n_rep = int(round(self.replay_ratio * n_current))
-                xr, yr = self._sample_replay(n_rep, x.size(-1), device)
+                ext = self.rehearsal is not None and self.cl.memory.size > 0
+                xr, yr = (None, None) if ext else self._sample_replay(
+                    n_rep, x.size(-1), device)
                 if xr is not None:
                     x = torch.cat([x, xr], dim=0)
                     y = torch.cat([y, yr], dim=0)
 
                 optimizer.zero_grad(set_to_none=True)
                 loss, comp = self.compute_total_loss(
-                    model, x, y, n_current=n_current)
+                    model, x, y, n_current=n_current,
+                    mask_absent=ext and self.rehearsal == "erace")
+                if ext:
+                    loss = loss + self._rehearsal_loss(model, n_rep, device)
                 loss.backward()
                 if self.grad_clip > 0:
                     nn.utils.clip_grad_norm_(model.parameters(),
@@ -317,6 +418,8 @@ class ContinualAdversarialTrainer:
         if self.use_replay:
             self.cl.memory.add_task_data(np.asarray(X_train),
                                          np.asarray(y_train))
+            if self.rehearsal == "derpp":
+                self._store_der_logits(model, device)
         # 2) freeze KD teacher
         if self.cl.use_kd:
             import copy

@@ -59,8 +59,17 @@ class ClassBalancedFocalLoss(nn.Module):
         gamma:           float = 2.0,
         label_smoothing: float = 0.0,
         reduction:       str   = "mean",
+        per_batch:       bool  = False,
     ):
         super().__init__()
+        # per_batch=True (R3 fix): weights are recomputed in forward() from
+        # the classes PRESENT in the batch (current task + replay rows) and
+        # normalised to mean 1 over those classes only. The legacy per-task
+        # mode floors absent classes at count 1, which hands them almost all
+        # the normalised weight mass and shrinks every present class to
+        # ~1e-4 (kept only to reproduce the withdrawn results).
+        self.per_batch = per_batch
+        self.beta = beta
         spc = np.asarray(samples_per_class, dtype=np.float64)
         # Guard against zero-count classes (regularize by +1)
         spc = np.maximum(spc, 1.0)
@@ -74,6 +83,21 @@ class ClassBalancedFocalLoss(nn.Module):
         self.label_smoothing = label_smoothing
         self.reduction       = reduction
         self.n_classes       = len(weights)
+
+    @torch.no_grad()
+    def batch_weights(self, targets: torch.Tensor, n_cls: int) -> torch.Tensor:
+        """Effective-number weights over the classes present in ``targets``,
+        normalised to mean 1 over present classes. Absent classes get 0
+        (they never index the weight vector)."""
+        counts = torch.bincount(targets, minlength=n_cls).double()
+        present = counts > 0
+        w = torch.zeros(n_cls, dtype=torch.float64, device=targets.device)
+        eff = 1.0 - torch.pow(torch.tensor(self.beta, dtype=torch.float64,
+                                           device=targets.device),
+                              counts[present])
+        wp = (1.0 - self.beta) / eff
+        w[present] = wp / wp.sum() * present.sum()
+        return w.float()
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Move weights to logits device if needed (handle multi-GPU / device swap)
@@ -96,6 +120,8 @@ class ClassBalancedFocalLoss(nn.Module):
             pt = torch.exp(-ce_per_sample)
 
         focal = (1.0 - pt).clamp(min=1e-8).pow(self.gamma) * ce_per_sample
+        if self.per_batch:
+            w = self.batch_weights(targets, logits.size(-1))
         sample_weights = w[targets]
         loss = sample_weights * focal
 

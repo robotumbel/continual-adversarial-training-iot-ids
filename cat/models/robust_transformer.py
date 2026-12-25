@@ -37,8 +37,29 @@ except Exception:                     # fallback
 
 
 def sn_linear(in_f, out_f):
-    """Spectrally-normalized linear layer (bounded Lipschitz constant)."""
-    return _sn(nn.Linear(in_f, out_f))
+    """Spectrally-normalized linear layer (bounded Lipschitz constant).
+
+    sigma is floored at 1e-6 before W / sigma. Identical to the standard
+    parametrization whenever sigma > 1e-6; it only prevents 0/0 when a
+    weight decays to zero because it receives no loss gradient (Q/K
+    projections when the input is a single token, R3 no-expansion runs)."""
+    lin = _sn(nn.Linear(in_f, out_f))
+    par = lin.parametrizations.weight[0]
+    if hasattr(par, "_power_method"):
+        _orig = type(par).forward
+
+        def _safe_forward(self, weight):
+            if weight.ndim == 1:
+                return _orig(self, weight)
+            wm = self._reshape_weight_to_matrix(weight)
+            if self.training:
+                self._power_method(wm, self.n_power_iterations)
+            u = self._u.clone(memory_format=torch.contiguous_format)
+            v = self._v.clone(memory_format=torch.contiguous_format)
+            sigma = torch.vdot(u, torch.mv(wm, v))
+            return weight / sigma.clamp_min(1e-6)
+        par.forward = _safe_forward.__get__(par, type(par))
+    return lin
 
 
 class _SinusoidalPE(nn.Module):

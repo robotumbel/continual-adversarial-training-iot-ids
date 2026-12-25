@@ -147,9 +147,14 @@ class KnowledgeDistillation:
         n_shared = min(new_logits.size(1), old_logits.size(1))
 
         soft_old = F.log_softmax(old_logits[:, :n_shared] / T, dim=1)
-        soft_new = F.softmax(new_logits[:, :n_shared] / T, dim=1)
+        # Student distribution passed in log space (log_target=True). Same
+        # value as kl_div(soft_old, softmax(new)), but the gradient of
+        # p*log(p) no longer becomes NaN when a student probability
+        # underflows to exactly 0 (seen with confident MLP students, R3).
+        log_new  = F.log_softmax(new_logits[:, :n_shared] / T, dim=1)
 
-        kd_loss  = F.kl_div(soft_old, soft_new, reduction="batchmean") * (T ** 2)
+        kd_loss  = F.kl_div(soft_old, log_new, reduction="batchmean",
+                            log_target=True) * (T ** 2)
 
         total = self.alpha * ce_loss + (1.0 - self.alpha) * kd_loss
         return total

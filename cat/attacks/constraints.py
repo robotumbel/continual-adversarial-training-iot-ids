@@ -91,7 +91,17 @@ class FeatureConstraintClassifier:
 
     TYPES = ("INTEGER_PROTOCOL", "INTEGER_STAT", "CONTINUOUS")
 
-    def __init__(self):
+    def __init__(self, bounds: str = "legacy"):
+        # bounds="legacy": the original rule (Tukey fences on continuous
+        #   features, rounding of keyword-matched "protocol" columns). R3 found
+        #   that this set excludes most CLEAN rows (window-averaged fields such
+        #   as "Protocol Type" are not integers; heavy tails exceed the fences),
+        #   so projection alone moved clean traffic. Kept to reproduce old runs.
+        # bounds="data" (R3): per-feature [min, max] of the training partition,
+        #   and rounding only for columns whose training values are all
+        #   integers. Every training row lies in this set by construction.
+        assert bounds in ("legacy", "data"), bounds
+        self.bounds = bounds
         self.feature_names: List[str] = []
         self.feature_types: List[str] = []
         self.lower_bounds:  np.ndarray = None
@@ -120,6 +130,12 @@ class FeatureConstraintClassifier:
         for i, name in enumerate(feature_names):
             col = X_raw[:, i]
             name_lower = name.lower()
+
+            if self.bounds == "data":
+                ftypes.append("INTEGER_STAT" if _is_integer_column(col) else "CONTINUOUS")
+                lowers[i] = float(np.nanmin(col))
+                uppers[i] = float(np.nanmax(col))
+                continue
 
             # ── Check for protocol keyword match ─────────────────────────────
             matched_key = None

@@ -1,0 +1,7 @@
+backbone,params,cat_state_MB,epoch_s_trades,epoch_s_clean,trades_x,gpu_ms_b1,gpu_ms_per_sample_b512,cpu_ms_b1,device
+dnn,60363,0.46,2.25,0.27,8.3,0.526,0.0007,0.106,NVIDIA GeForce RTX 4050 Laptop GPU
+lstm,235851,1.8,2.65,0.37,7.1,0.573,0.0011,0.308,NVIDIA GeForce RTX 4050 Laptop GPU
+transformer,350779,2.68,6.48,0.94,6.9,1.794,0.0035,0.648,NVIDIA GeForce RTX 4050 Laptop GPU
+rdt,379294,2.89,17.84,2.93,6.1,5.637,0.0112,1.627,NVIDIA GeForce RTX 4050 Laptop GPU
+aam_trans_no_gates,357563,2.73,12.76,2.0,6.4,3.518,0.0069,1.385,NVIDIA GeForce RTX 4050 Laptop GPU
+aam_trans,399767,3.05,15.18,2.45,6.2,4.126,0.0082,1.88,NVIDIA GeForce RTX 4050 Laptop GPU

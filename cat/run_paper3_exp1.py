@@ -71,6 +71,11 @@ def build_model(backbone, n_features, n_classes, seq_len):
                                       n_heads=4, n_layers=3, d_ff=384,
                                       n_classes=n_classes, max_seq_len=seq_len,
                                       dropout=0.1)
+    if backbone == "pft_trans":
+        # PFT-TRANS (thesis Objective 1) as a CAT backbone, for Objective 1 + 2
+        from models.pft_trans import PFTTransIDS
+        return PFTTransIDS(input_dim=n_features, n_classes=n_classes, d_model=96,
+                           n_heads=4, n_layers=3, d_ff=384, dropout=0.1)
     if backbone == "rdt":
         # Robust Denoising Transformer: feature-denoising + spectral norm
         return RobustDenoiseTransformerIDS(
@@ -124,7 +129,8 @@ def _uses_cl(backbone: str) -> bool:
     contribution from the CL-machinery contribution."""
     return (backbone.startswith("aam_trans")
             or backbone == "transformer_cl"
-            or backbone == "rdt")
+            or backbone == "rdt"
+            or backbone == "pft_trans")
 
 
 # Component combinations for the CL+AT ablation. Each maps to the five
@@ -140,7 +146,17 @@ VARIANTS = {
     # existing 10K transformer results, for a fair non-transformer comparison.
     "ewckd":     dict(ewc=True,  kd=True,  replay=False, rrep=False, rfish=False),
     "cat":       dict(ewc=True,  kd=True,  replay=True,  rrep=False, rfish=False),
+    # R3 pairwise ablation (Reviewer 1): replay with each consolidation term.
+    "replay_ewc": dict(ewc=True, kd=False, replay=True, rrep=False, rfish=False),
+    "replay_kd":  dict(ewc=False, kd=True, replay=True, rrep=False, rfish=False),
     "robustcat": dict(ewc=True,  kd=True,  replay=True,  rrep=True,  rfish=True),
+    # R3: CAT-adv without EWC (and hence without the robust Fisher).
+    "rrep_kd":   dict(ewc=False, kd=True, replay=True, rrep=True, rfish=False),
+    # R3 external comparators on the same adversarial objective and memory.
+    "derpp":     dict(ewc=False, kd=False, replay=True, rrep=False, rfish=False),
+    "erace":     dict(ewc=False, kd=False, replay=True, rrep=False, rfish=False),
+    # R3 upper bound: adversarial training on all tasks at once.
+    "joint":     dict(ewc=False, kd=False, replay=False, rrep=False, rfish=False),
     # BiC (Wu et al. 2019): rehearsal + distillation + a post-task linear
     # bias-correction stage (handled separately via fit_bias_correction).
     "bic":       dict(ewc=False, kd=True,  replay=True,  rrep=False, rfish=False),
@@ -235,6 +251,12 @@ def _load_completed(master_path):
 # ──────────────────────────────────────────────────────────────────────────
 def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # R3 (Reviewer 1): full-precision FP32 on Ampere; TF32 off everywhere.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    if device.type == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name(0)} | TF32 disabled",
+              flush=True)
     here = os.path.dirname(os.path.abspath(__file__))
     if args.run_dir:
         run_dir = args.run_dir if os.path.isabs(args.run_dir) \
@@ -295,7 +317,7 @@ def main(args):
                         csv_path=dataset_paths[ds_name], dataset_name=ds_name,
                         label_column=LABEL_COLUMN, mode="multiclass",
                         sample_frac=frac, test_size=TEST_SIZE,
-                        seq_len=SEQ_LEN, seq_noise=SEQ_NOISE_STD,
+                        seq_len=args.seq_len, seq_noise=args.seq_noise,
                         random_seed=seed,
                         benign_label=BENIGN_LABELS.get(ds_name),
                         # balanced subsets are pre-sized; use the whole file
@@ -322,7 +344,7 @@ def main(args):
                     torch.backends.cudnn.enabled = backbone not in ("lstm", "rnn")
 
                     model = build_model(backbone, data["n_features"],
-                                        n_classes, SEQ_LEN).to(device)
+                                        n_classes, args.seq_len).to(device)
                     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3,
                                                  weight_decay=1e-5)
                     sw = resolve_variant(variant, backbone)
@@ -333,6 +355,9 @@ def main(args):
                         use_ewc=sw["ewc"], use_kd=sw["kd"],
                         use_replay=sw["replay"],
                         robust_replay=sw["rrep"], robust_fisher=sw["rfish"],
+                        kd_alpha=args.kd_alpha,
+                        rehearsal=variant if variant in ("derpp", "erace")
+                        else None,
                         random_seed=seed)
 
                     # T x T clean-accuracy task matrix
@@ -345,7 +370,30 @@ def main(args):
                     bias_corr = BiasCorrection() if use_bic else None
                     seen_cls  = set()
 
-                    for t_id, task in enumerate(tasks):
+                    if variant == "joint":
+                        # Every task's attack rows plus the benign rows once
+                        # (each task repeats the same benign rows).
+                        Xj = np.concatenate([tasks[0]["X_train"]] + [
+                            t["X_train"][t["y_train"] != 0] for t in tasks[1:]])
+                        yj = np.concatenate([tasks[0]["y_train"]] + [
+                            t["y_train"][t["y_train"] != 0] for t in tasks[1:]])
+                        logger.info(f"  -- Joint training (n={len(yj)}, "
+                                    f"classes={np.bincount(yj).tolist()})")
+                        cat.set_class_loss(yj, n_classes, device,
+                                           mode=args.class_weight)
+                        jl = _loader(Xj, yj)
+                        del Xj
+                        cat.train_task(model, jl, optimizer, device,
+                                       epochs=epochs)
+                        # One model, so each task keeps one accuracy: AA is
+                        # its mean; BWT is 0 by construction, not a result.
+                        for j in range(T):
+                            task_mat[j, j:] = clean_accuracy(
+                                model, tasks[j]["X_val"], tasks[j]["y_val"],
+                                device)
+
+                    for t_id, task in enumerate(
+                            [] if variant == "joint" else tasks):
                         logger.info(f"  -- Task {t_id+1}/{T}: "
                                     f"family={task['family']} "
                                     f"(train n={len(task['y_train'])})")
@@ -368,7 +416,8 @@ def main(args):
 
                         loader = _loader(Xtr, ytr)
                         # Class-balanced focal loss for THIS task's label mix
-                        cat.set_class_loss(ytr, n_classes, device)
+                        cat.set_class_loss(ytr, n_classes, device,
+                                           mode=args.class_weight)
                         cat.train_task(model, loader, optimizer, device,
                                        epochs=epochs)
 
@@ -506,6 +555,12 @@ def main(args):
                     try:
                         torch.save(model.state_dict(),
                                    os.path.join(run_dir, f"model_{tag}.pth"))
+                        if use_bic:   # correction is not in the state dict
+                            import json
+                            with open(os.path.join(run_dir, f"bias_{tag}.json"),
+                                      "w", encoding="utf-8") as bfh:
+                                json.dump([[i.tolist(), a, b] for i, a, b in
+                                           bias_corr.stages], bfh)
                     except Exception as se:
                         logger.warning(f"  checkpoint save failed: {se}")
 
@@ -578,15 +633,24 @@ if __name__ == "__main__":
                     default=["aam_trans", "aam_trans_no_gates", "transformer"],
                     choices=["aam_trans", "aam_trans_no_gates",
                              "aam_trans_no_anomaly", "transformer",
-                             "transformer_cl", "rdt", "lstm", "dnn"])
+                             "transformer_cl", "rdt", "lstm", "dnn",
+                             "pft_trans"])
     ap.add_argument("--epsilon",   type=float, default=0.10)
     ap.add_argument("--alpha",     type=float, default=0.02)
     ap.add_argument("--pgd-steps", type=int,   default=7)
     ap.add_argument("--beta",      type=float, default=6.0)
+    ap.add_argument("--class-weight", default="cb_batch",
+                    choices=["cb_batch", "cb_task", "ce"],
+                    help="cb_batch: class-balanced focal over classes present "
+                         "in each batch (R3 fix). cb_task: legacy per-task "
+                         "weights (withdrawn results). ce: plain CE.")
     ap.add_argument("--ewc-lambda", type=float, default=1000.0,
                     help="EWC penalty strength (sensitivity sweep, pt 10).")
     ap.add_argument("--kd-temp",    type=float, default=2.0,
                     help="KD distillation temperature (sensitivity sweep).")
+    ap.add_argument("--kd-alpha",   type=float, default=0.5,
+                    help="Weight of the hard-label CE inside the KD loss; "
+                         "0 gives pure distillation.")
     ap.add_argument("--bias-correct", action="store_true",
                     help="Add the BiC bias-correction stage on top of the "
                          "chosen variant (e.g. --variant cat --bias-correct "
@@ -598,4 +662,10 @@ if __name__ == "__main__":
     ap.add_argument("--bc-adv-w", type=float, default=1.0,
                     help="Weight on the adversarial term in the robust bias-"
                          "correction fit (>1 emphasises worst-case logits).")
+    ap.add_argument("--seq-len", type=int, default=SEQ_LEN,
+                    help="Timesteps per flow in the sequence expansion. 1 "
+                         "feeds each flow as a single token (no expansion; "
+                         "Reviewer 2, comment 8).")
+    ap.add_argument("--seq-noise", type=float, default=SEQ_NOISE_STD,
+                    help="Std of the Gaussian jitter added at each timestep.")
     main(ap.parse_args())
