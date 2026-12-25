@@ -62,3 +62,10 @@ for m in METRICS:
     ph = holm([r[2] for r in rows])
     for (b, dm, p), q in zip(rows, ph):
         print(f"{m:16s} {b:20s} {dm:+.3f} p={p:.3f} holm={q:.3f}")
+
+# Gate ablation quoted in Section VI-I: AAT against AAT without gates,
+# seed-paired over the two claim benchmarks (n = 10), sign-flip test.
+print("\nAAT gates: aam_trans - aam_trans_no_gates (n=10)")
+for m in ["clean", "worst_0.1"]:
+    x = (piv[m]["aam_trans"] - piv[m]["aam_trans_no_gates"]).values
+    print(f"{m:10s} {x.mean():+.3f} p={flip_p(x):.3f}")
