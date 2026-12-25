@@ -48,7 +48,7 @@ NAME = {"seqft": "Seq-FT (no AT, no CL)", "seqat": "Seq-AT", "seqat_ce": "Seq-AT
         "cat_ce": "CAT, plain CE", "cat_beta0": "CAT, $\\beta=0$",
         "rrep_kd": "CAT-adv without EWC", "cat_adv": "CAT-adv",
         "bic": "BiC", "rbc": "RBC", "derpp": "DER++", "erace": "ER-ACE",
-        "joint": "Joint (upper bound)"}
+        "joint": "Joint"}
 R, W = "clean", "worst_0.1"
 
 
@@ -283,7 +283,7 @@ def table_seq(d1, d50):
         lines.append(" & ".join(r) + " \\\\")
     body = "\n".join(lines)
     write("tab_seq.tex", f"""\\begin{{table*}}[!t]
-\\caption{{Effect of the sequence expansion (Reviewer question R2-8). ``Exp.'': each flow repeated as 50 time steps with Gaussian jitter $\\mathcal{{N}}(0,0.01^2)$, the setting of the previous version; ``None'': one token per flow, the main setting of this version. Pooled over CICIoMT2024 and TON\\_IoT ($n=10$); $\\Delta$ = None $-$ Exp., $p$ from the sign-flip test. Same evaluation protocol in both columns.}}\\label{{tab:seq}}
+\\caption{{Effect of the sequence expansion. ``Exp.'': each flow repeated as 50 time steps with Gaussian jitter $\\mathcal{{N}}(0,0.01^2)$, the setting of the previous version; ``None'': one token per flow, the main setting of this version. Pooled over CICIoMT2024 and TON\\_IoT ($n=10$); $\\Delta$ = None $-$ Exp., $p$ from the sign-flip test. Same evaluation protocol in both columns.}}\\label{{tab:seq}}
 \\centering\\scriptsize
 \\setlength{{\\tabcolsep}}{{3pt}}
 \\begin{{tabular}}{{@{{}}lcccccccccc@{{}}}}
@@ -330,7 +330,7 @@ def table_ablation(d):
             r += [fd(st[m][0][i]), fp(st[m][1][i])]
         pl.append(" & ".join(r) + " \\\\")
     write("tab_ablation.tex", f"""\\begin{{table}}[!t]
-\\caption{{Ablation of the continual mechanisms, \\emph{{with}} the sequence expansion of the previous version (these runs exist only in that setting). Top: mean over five seeds. Bottom: seed-paired differences pooled over the two benchmarks ($n=10$), $p_{{\\mathrm{{H}}}}$: sign-flip test, Holm-adjusted over the contrasts within each metric. The ablation is exploratory and outside the confirmatory family.}}\\label{{tab:ablation}}
+\\caption{{Ablation of the continual mechanisms, with the sequence expansion of the previous version (these runs exist only in that setting). Top: mean over five seeds. Bottom: seed-paired differences pooled over the two benchmarks ($n=10$), $p_{{\\mathrm{{H}}}}$: sign-flip test, Holm-adjusted over the contrasts within each metric. The ablation is exploratory and outside the confirmatory family.}}\\label{{tab:ablation}}
 \\centering\\scriptsize
 \\setlength{{\\tabcolsep}}{{2pt}}
 \\begin{{tabular}}{{@{{}}lcccc@{{}}}}
